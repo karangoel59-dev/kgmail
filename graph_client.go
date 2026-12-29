@@ -535,3 +535,25 @@ func MoveEmailsGraph(cfg AccountConfig, ids []string, dest string, createIfMissi
 	}
 	return result, nil
 }
+
+// MarkEmailsGraph sets isRead on each message by ID.
+func MarkEmailsGraph(cfg AccountConfig, ids []string, read bool) (*MarkResult, error) {
+	body, err := json.Marshal(map[string]bool{"isRead": read})
+	if err != nil {
+		return nil, err
+	}
+
+	result := &MarkResult{}
+	for _, id := range ids {
+		_, err := graphAPIRequest(&cfg, "PATCH", fmt.Sprintf("%s/messages/%s", graphUserURL(cfg), url.PathEscape(id)), body)
+		if err != nil {
+			if strings.Contains(err.Error(), "HTTP 404") {
+				result.NotFound = append(result.NotFound, id)
+				continue
+			}
+			return result, fmt.Errorf("failed to update read status for message %s: %w", id, err)
+		}
+		result.Updated = append(result.Updated, id)
+	}
+	return result, nil
+}

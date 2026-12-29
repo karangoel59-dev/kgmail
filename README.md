@@ -29,6 +29,8 @@ A lightweight, high-performance Multi-Account Email Manager and native **Model C
 | `list_folders` | Lists all available mailboxes/folders for an account (e.g. INBOX, Sent, Archive, Spam) | `account` *(required)* |
 | `move_emails` | Moves emails into another folder to organize the mailbox; unread status is preserved and moves are reversible | `account` *(required)*, `message_ids` *(required)*, `destination` *(required)*, `folder`, `create_if_missing` |
 | `create_folder` | Creates a mail folder; use `/` for nested folders (e.g. `Receipts/2026`) | `account` *(required)*, `name` *(required)* |
+| `mark_as_read` | Marks one or more emails as read; reversible with `mark_as_unread` | `account` *(required)*, `message_ids` *(required)*, `folder` |
+| `mark_as_unread` | Marks one or more emails as unread; reversible with `mark_as_read` | `account` *(required)*, `message_ids` *(required)*, `folder` |
 | `send_email` | Sends an email via SMTP (or Microsoft Graph for Graph accounts). Annotated as destructive so MCP clients can ask before sending | `account` *(required)*, `to` *(required)*, `subject` *(required)*, `body` *(required)*, `cc`, `bcc`, `is_html`, `in_reply_to`, `attachments` |
 
 ---
@@ -179,6 +181,8 @@ kgmail folders google
 # Organize: move emails into a folder (IDs from unread/search; --create makes the folder if missing)
 kgmail move google 1234,1235 Receipts --create
 kgmail move google 88 INBOX --folder Receipts
+kgmail mark-read google 1234,1235
+kgmail mark-unread google 1234 --folder Receipts
 kgmail mkdir work "Projects/2026"
 
 # Send an email via SMTP

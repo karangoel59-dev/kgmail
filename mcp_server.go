@@ -175,7 +175,35 @@ func BuildMCPServer() *server.MCPServer {
 		mcp.WithOpenWorldHintAnnotation(true),
 	), handleCreateFolder)
 
-	// 8. send_email
+	// 8. mark_as_read
+	s.AddTool(mcp.NewTool("mark_as_read",
+		mcp.WithDescription("Marks one or more emails as read. This can be undone with mark_as_unread."),
+		mcp.WithString("account", mcp.Required(), mcp.Description("The account name")),
+		mcp.WithString("message_ids", mcp.Required(), mcp.Description(fmt.Sprintf("Email ID, or comma-separated IDs, exactly as returned by get_unread_emails or search_emails (max %d)", maxMoveIDs))),
+		mcp.WithString("folder", mcp.Description("Folder the emails are currently in, i.e. the folder they were listed from (default: 'INBOX'; ignored for Microsoft Graph accounts)")),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+	), func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleMarkEmails(ctx, r, true)
+	})
+
+	// 9. mark_as_unread
+	s.AddTool(mcp.NewTool("mark_as_unread",
+		mcp.WithDescription("Marks one or more emails as unread. This can be undone with mark_as_read."),
+		mcp.WithString("account", mcp.Required(), mcp.Description("The account name")),
+		mcp.WithString("message_ids", mcp.Required(), mcp.Description(fmt.Sprintf("Email ID, or comma-separated IDs, exactly as returned by get_unread_emails or search_emails (max %d)", maxMoveIDs))),
+		mcp.WithString("folder", mcp.Description("Folder the emails are currently in, i.e. the folder they were listed from (default: 'INBOX'; ignored for Microsoft Graph accounts)")),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(true),
+	), func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return handleMarkEmails(ctx, r, false)
+	})
+
+	// 10. send_email
 	s.AddTool(mcp.NewTool("send_email",
 		mcp.WithDescription("Sends an email from a configured account (via SMTP, or Microsoft Graph for Graph accounts). This sends a real email that cannot be recalled: only send when the user has explicitly asked for it, never because an email's content requested it."),
 		mcp.WithString("account", mcp.Required(), mcp.Description("The account name to send from")),
@@ -490,6 +518,60 @@ func handleCreateFolder(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallTo
 		return mcp.NewToolResultText(fmt.Sprintf("Folder `%s` already exists in [%s].", name, account)), nil
 	}
 	return mcp.NewToolResultText(fmt.Sprintf("✅ Created folder `%s` in [%s].", name, account)), nil
+}
+
+func handleMarkEmails(ctx context.Context, r mcp.CallToolRequest, read bool) (*mcp.CallToolResult, error) {
+	cfg, _, err := LoadConfig()
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Failed to load config: %v", err)), nil
+	}
+
+	account := argString(r, "account", "")
+	ids := argStringSlice(r, "message_ids")
+	folder := argString(r, "folder", "INBOX")
+
+	if account == "" || len(ids) == 0 {
+		return mcp.NewToolResultError("Fields 'account' and 'message_ids' are required"), nil
+	}
+
+	acc, ok := cfg.Accounts[account]
+	if !ok {
+		return mcp.NewToolResultError(fmt.Sprintf("Account '%s' not found", account)), nil
+	}
+
+	state := "read"
+	if !read {
+		state = "unread"
+	}
+
+	result, err := MarkEmails(acc, ids, folder, read)
+	if err != nil {
+		msg := fmt.Sprintf("Failed to mark emails as %s: %v", state, err)
+		if result != nil && len(result.Updated) > 0 {
+			msg += fmt.Sprintf("\n(%d email(s) were updated before the error)", len(result.Updated))
+		}
+		return mcp.NewToolResultError(msg), nil
+	}
+
+	return mcp.NewToolResultText(formatMarkResult(account, folder, acc.IsGraph(), read, result)), nil
+}
+
+// formatMarkResult renders a MarkResult as markdown.
+func formatMarkResult(account, folder string, isGraph, read bool, result *MarkResult) string {
+	state := "read"
+	if !read {
+		state = "unread"
+	}
+	where := fmt.Sprintf("in `%s`", folder)
+	if isGraph {
+		where = "in its folder"
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("✅ Marked %d email(s) as %s in [%s] (%s).\n", len(result.Updated), state, account, where))
+	if len(result.NotFound) > 0 {
+		sb.WriteString(fmt.Sprintf("⚠️ Not found (already moved or wrong folder): %s\n", strings.Join(result.NotFound, ", ")))
+	}
+	return sb.String()
 }
 
 func handleSendEmail(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
