@@ -14,7 +14,7 @@ import (
 	"github.com/emersion/go-message/mail"
 )
 
-const graphBaseURL = "https://graph.microsoft.com/v1.0"
+var graphBaseURL = "https://graph.microsoft.com/v1.0"
 
 type graphFolderListResponse struct {
 	Value []struct {
@@ -268,14 +268,18 @@ func graphSummaries(accountName string, data []byte) ([]EmailSummary, error) {
 	summaries := make([]EmailSummary, 0, len(resp.Value))
 	for _, m := range resp.Value {
 		t, _ := time.Parse(time.RFC3339, m.ReceivedDateTime)
+		isRead := m.IsRead
+		hasAtt := m.HasAttachments
 		summaries = append(summaries, EmailSummary{
-			Account:   accountName,
-			ID:        m.ID,
-			From:      formatGraphRecipient(m.From),
-			Subject:   m.Subject,
-			Date:      t,
-			Snippet:   m.BodyPreview,
-			MessageID: m.InternetMessageId,
+			Account:        accountName,
+			ID:             m.ID,
+			From:           formatGraphRecipient(m.From),
+			Subject:        m.Subject,
+			Date:           t,
+			Snippet:        m.BodyPreview,
+			MessageID:      m.InternetMessageId,
+			IsRead:         &isRead,
+			HasAttachments: &hasAtt,
 		})
 	}
 	return summaries, nil
@@ -315,7 +319,7 @@ func GetUnreadEmailsGraph(accountName string, cfg AccountConfig, folder string, 
 
 	// Graph rejects $orderby on a property that isn't also the first term of $filter
 	// (InefficientFilter), hence the always-true receivedDateTime clause.
-	apiURL := fmt.Sprintf("%s/mailFolders/%s/messages?$filter=receivedDateTime%%20ge%%201900-01-01T00:00:00Z%%20and%%20isRead%%20eq%%20false&$orderby=receivedDateTime%%20desc&$top=%d&$select=id,subject,from,receivedDateTime,bodyPreview,internetMessageId",
+	apiURL := fmt.Sprintf("%s/mailFolders/%s/messages?$filter=receivedDateTime%%20ge%%201900-01-01T00:00:00Z%%20and%%20isRead%%20eq%%20false&$orderby=receivedDateTime%%20desc&$top=%d&$select=id,subject,from,receivedDateTime,bodyPreview,internetMessageId,isRead,hasAttachments",
 		graphUserURL(cfg), folderPath, limit)
 
 	data, err := graphAPIRequest(&cfg, "GET", apiURL, nil)
@@ -325,7 +329,65 @@ func GetUnreadEmailsGraph(accountName string, cfg AccountConfig, folder string, 
 	return graphSummaries(accountName, data)
 }
 
+func escapeKQL(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`)
+}
+
+// buildGraphSearchQuery builds the query string for Graph /messages.
+// Graph forbids combining $search with $filter or $orderby, so structured-only queries
+// use $filter+$orderby while free-text (or partial-name From) queries use KQL $search.
+func buildGraphSearchQuery(f SearchFilter, limit int) string {
+	selectFields := "id,subject,from,receivedDateTime,bodyPreview,internetMessageId,isRead,hasAttachments"
+	useSearch := f.Query != "" || (f.From != "" && !strings.Contains(f.From, "@"))
+	if useSearch {
+		var clauses []string
+		if f.Query != "" {
+			clauses = append(clauses, `"`+escapeKQL(f.Query)+`"`)
+		}
+		if f.From != "" {
+			clauses = append(clauses, `from:"`+escapeKQL(f.From)+`"`)
+		}
+		if f.UnreadOnly {
+			clauses = append(clauses, "isRead:false")
+		}
+		if f.HasAttachments {
+			clauses = append(clauses, "hasAttachments:true")
+		}
+		if !f.Since.IsZero() {
+			clauses = append(clauses, "received>="+f.Since.Format("2006-01-02"))
+		}
+		if !f.Before.IsZero() {
+			clauses = append(clauses, "received<"+f.Before.Format("2006-01-02"))
+		}
+		return fmt.Sprintf("$search=%s&$top=%d&$select=%s", graphQueryEscape(strings.Join(clauses, " AND ")), limit, selectFields)
+	}
+
+	since := "1900-01-01T00:00:00Z"
+	if !f.Since.IsZero() {
+		since = f.Since.UTC().Format(time.RFC3339)
+	}
+	filters := []string{"receivedDateTime ge " + since}
+	if !f.Before.IsZero() {
+		filters = append(filters, "receivedDateTime lt "+f.Before.UTC().Format(time.RFC3339))
+	}
+	if f.From != "" {
+		filters = append(filters, "from/emailAddress/address eq '"+strings.ReplaceAll(f.From, "'", "''")+"'")
+	}
+	if f.UnreadOnly {
+		filters = append(filters, "isRead eq false")
+	}
+	if f.HasAttachments {
+		filters = append(filters, "hasAttachments eq true")
+	}
+	return fmt.Sprintf("$filter=%s&$orderby=receivedDateTime%%20desc&$top=%d&$select=%s",
+		graphQueryEscape(strings.Join(filters, " and ")), limit, selectFields)
+}
+
 func SearchEmailsGraph(accountName string, cfg AccountConfig, query string, folder string, limit int) ([]EmailSummary, error) {
+	return SearchEmailsGraphFiltered(accountName, cfg, SearchFilter{Query: query}, folder, limit)
+}
+
+func SearchEmailsGraphFiltered(accountName string, cfg AccountConfig, filter SearchFilter, folder string, limit int) ([]EmailSummary, error) {
 	limit = clampLimit(limit)
 
 	folderPath, err := resolveGraphFolder(&cfg, folder)
@@ -333,10 +395,8 @@ func SearchEmailsGraph(accountName string, cfg AccountConfig, query string, fold
 		return nil, err
 	}
 
-	// $search takes a double-quoted KQL string; embedded quotes must be backslash-escaped.
-	escaped := strings.ReplaceAll(strings.ReplaceAll(query, `\`, `\\`), `"`, `\"`)
-	apiURL := fmt.Sprintf("%s/mailFolders/%s/messages?$search=%s&$top=%d&$select=id,subject,from,receivedDateTime,bodyPreview,internetMessageId",
-		graphUserURL(cfg), folderPath, graphQueryEscape(`"`+escaped+`"`), limit)
+	apiURL := fmt.Sprintf("%s/mailFolders/%s/messages?%s",
+		graphUserURL(cfg), folderPath, buildGraphSearchQuery(filter, limit))
 
 	data, err := graphAPIRequest(&cfg, "GET", apiURL, nil)
 	if err != nil {
@@ -436,22 +496,18 @@ func graphFileAttachments(attachments []Attachment) ([]map[string]string, error)
 	return files, nil
 }
 
-func SendEmailGraph(cfg AccountConfig, msg OutgoingEmail) error {
-	if msg.InReplyTo != "" {
-		return fmt.Errorf("replying in-thread (in_reply_to) is not supported for Microsoft Graph accounts yet")
-	}
-
+func buildGraphMessage(msg OutgoingEmail, includeAttachments bool) (map[string]any, error) {
 	to, err := parseAddresses(msg.To)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cc, err := parseAddresses(msg.Cc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bcc, err := parseAddresses(msg.Bcc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	contentType := "Text"
@@ -473,12 +529,138 @@ func SendEmailGraph(cfg AccountConfig, msg OutgoingEmail) error {
 	if len(bcc) > 0 {
 		message["bccRecipients"] = graphRecipients(bcc)
 	}
-	if len(msg.Attachments) > 0 {
+	if includeAttachments && len(msg.Attachments) > 0 {
 		files, err := graphFileAttachments(msg.Attachments)
+		if err != nil {
+			return nil, err
+		}
+		message["attachments"] = files
+	}
+	return message, nil
+}
+
+func graphFindMessageByInternetID(cfg *AccountConfig, rawMsgID string) (string, error) {
+	msgID, err := normalizeMsgID(rawMsgID)
+	if err != nil {
+		return "", err
+	}
+	filter := fmt.Sprintf("internetMessageId eq '<%s>'", strings.ReplaceAll(msgID, "'", "''"))
+	apiURL := fmt.Sprintf("%s/messages?$filter=%s&$select=id&$top=1", graphUserURL(*cfg), graphQueryEscape(filter))
+	data, err := graphAPIRequest(cfg, "GET", apiURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to look up original message %q: %w", rawMsgID, err)
+	}
+	var resp graphMessageListResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", err
+	}
+	if len(resp.Value) == 0 {
+		return "", fmt.Errorf("original message %q not found in Microsoft Graph mailbox", rawMsgID)
+	}
+	return resp.Value[0].ID, nil
+}
+
+// graphUploadAttachments attaches files to an existing Graph draft message.
+func graphUploadAttachments(cfg *AccountConfig, draftID string, attachments []Attachment) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	files, err := graphFileAttachments(attachments)
+	if err != nil {
+		return err
+	}
+	attURL := fmt.Sprintf("%s/messages/%s/attachments", graphUserURL(*cfg), url.PathEscape(draftID))
+	for _, f := range files {
+		payload, err := json.Marshal(f)
 		if err != nil {
 			return err
 		}
-		message["attachments"] = files
+		if _, err := graphAPIRequest(cfg, "POST", attURL, payload); err != nil {
+			return fmt.Errorf("failed to attach %s: %w", f["name"], err)
+		}
+	}
+	return nil
+}
+
+// graphCreateReplyDraft creates a threaded reply draft via Graph createReply, updates its
+// headers/body, and uploads any attachments. Callers either return the draft or send it.
+func graphCreateReplyDraft(cfg *AccountConfig, msg OutgoingEmail) (string, error) {
+	// Validate message fields and attachment size limit before creating a server-side draft.
+	patchMsg, err := buildGraphMessage(msg, false)
+	if err != nil {
+		return "", err
+	}
+	if len(msg.Attachments) > 0 {
+		if _, err := graphFileAttachments(msg.Attachments); err != nil {
+			return "", err
+		}
+	}
+
+	origID, err := graphFindMessageByInternetID(cfg, msg.InReplyTo)
+	if err != nil {
+		return "", err
+	}
+
+	createURL := fmt.Sprintf("%s/messages/%s/createReply", graphUserURL(*cfg), url.PathEscape(origID))
+	data, err := graphAPIRequest(cfg, "POST", createURL, []byte("{}"))
+	if err != nil {
+		return "", err
+	}
+	var draft struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(data, &draft); err != nil {
+		return "", err
+	}
+	if draft.ID == "" {
+		return "", fmt.Errorf("Microsoft Graph createReply returned an empty draft ID")
+	}
+
+	draftURL := fmt.Sprintf("%s/messages/%s", graphUserURL(*cfg), url.PathEscape(draft.ID))
+	cleanup := func() {
+		_, _ = graphAPIRequest(cfg, "DELETE", draftURL, nil)
+	}
+
+	patchBytes, err := json.Marshal(patchMsg)
+	if err != nil {
+		cleanup()
+		return "", err
+	}
+	if _, err := graphAPIRequest(cfg, "PATCH", draftURL, patchBytes); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := graphUploadAttachments(cfg, draft.ID, msg.Attachments); err != nil {
+		cleanup()
+		return "", err
+	}
+	return draft.ID, nil
+}
+
+func graphAccessError(cfg AccountConfig, action, perm string, err error) error {
+	if strings.Contains(err.Error(), "ErrorAccessDenied") || strings.Contains(err.Error(), "HTTP 403") {
+		return fmt.Errorf("%s failed: Azure App %s likely lacks the '%s' permission in tenant %s: %w", action, cfg.ClientID, perm, cfg.TenantID, err)
+	}
+	return err
+}
+
+func SendEmailGraph(cfg AccountConfig, msg OutgoingEmail) error {
+	if msg.InReplyTo != "" {
+		draftID, err := graphCreateReplyDraft(&cfg, msg)
+		if err != nil {
+			return graphAccessError(cfg, "replying to email", "Mail.ReadWrite / Mail.Send", err)
+		}
+		sendURL := fmt.Sprintf("%s/messages/%s/send", graphUserURL(cfg), url.PathEscape(draftID))
+		if _, err := graphAPIRequest(&cfg, "POST", sendURL, nil); err != nil {
+			_, _ = graphAPIRequest(&cfg, "DELETE", fmt.Sprintf("%s/messages/%s", graphUserURL(cfg), url.PathEscape(draftID)), nil)
+			return graphAccessError(cfg, "sending reply", "Mail.Send", err)
+		}
+		return nil
+	}
+
+	message, err := buildGraphMessage(msg, true)
+	if err != nil {
+		return err
 	}
 
 	bodyBytes, err := json.Marshal(map[string]any{
@@ -491,12 +673,153 @@ func SendEmailGraph(cfg AccountConfig, msg OutgoingEmail) error {
 
 	_, err = graphAPIRequest(&cfg, "POST", graphUserURL(cfg)+"/sendMail", bodyBytes)
 	if err != nil {
-		if strings.Contains(err.Error(), "ErrorAccessDenied") || strings.Contains(err.Error(), "HTTP 403") {
-			return fmt.Errorf("sending email failed: Azure App %s likely lacks the 'Mail.Send' permission in tenant %s: %w", cfg.ClientID, cfg.TenantID, err)
-		}
-		return err
+		return graphAccessError(cfg, "sending email", "Mail.Send", err)
 	}
 	return nil
+}
+
+// CreateDraftGraph saves msg as a draft in the mailbox (threaded when InReplyTo is set).
+func CreateDraftGraph(cfg AccountConfig, msg OutgoingEmail) (*DraftResult, error) {
+	if msg.InReplyTo != "" {
+		draftID, err := graphCreateReplyDraft(&cfg, msg)
+		if err != nil {
+			return nil, graphAccessError(cfg, "creating reply draft", "Mail.ReadWrite", err)
+		}
+		return &DraftResult{ID: draftID, Folder: "Drafts"}, nil
+	}
+
+	message, err := buildGraphMessage(msg, true)
+	if err != nil {
+		return nil, err
+	}
+	bodyBytes, err := json.Marshal(message)
+	if err != nil {
+		return nil, err
+	}
+	data, err := graphAPIRequest(&cfg, "POST", graphUserURL(cfg)+"/messages", bodyBytes)
+	if err != nil {
+		return nil, graphAccessError(cfg, "creating draft", "Mail.ReadWrite", err)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &created)
+	return &DraftResult{ID: created.ID, Folder: "Drafts"}, nil
+}
+
+// DownloadAttachmentGraph downloads the named file attachment from a Graph message into saveDir.
+func DownloadAttachmentGraph(cfg AccountConfig, messageID, filename, saveDir string) (*DownloadedAttachment, error) {
+	listURL := fmt.Sprintf("%s/messages/%s/attachments?$select=id,name,contentType,size",
+		graphUserURL(cfg), url.PathEscape(messageID))
+	data, err := graphAPIRequest(&cfg, "GET", listURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var listResp struct {
+		Value []struct {
+			ODataType   string `json:"@odata.type"`
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			ContentType string `json:"contentType"`
+			Size        int    `json:"size"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(data, &listResp); err != nil {
+		return nil, err
+	}
+
+	type attMeta struct {
+		odataType   string
+		id          string
+		name        string
+		contentType string
+		size        int
+	}
+	var available []string
+	var exact *attMeta
+	var ciMatches []attMeta
+	for _, a := range listResp.Value {
+		if a.Name == "" {
+			continue
+		}
+		available = append(available, a.Name)
+		meta := attMeta{odataType: a.ODataType, id: a.ID, name: a.Name, contentType: a.ContentType, size: a.Size}
+		if a.Name == filename {
+			exact = &meta
+			break
+		}
+		if strings.EqualFold(a.Name, filename) {
+			ciMatches = append(ciMatches, meta)
+		}
+	}
+
+	var chosen *attMeta
+	switch {
+	case exact != nil:
+		chosen = exact
+	case len(ciMatches) == 1:
+		chosen = &ciMatches[0]
+	case len(ciMatches) > 1:
+		return nil, fmt.Errorf("multiple attachments match %q (case-insensitively): %s", filename, strings.Join(available, ", "))
+	default:
+		if len(available) == 0 {
+			return nil, fmt.Errorf("message %s has no attachments", messageID)
+		}
+		return nil, fmt.Errorf("attachment %q not found in message %s (available: %s)", filename, messageID, strings.Join(available, ", "))
+	}
+
+	if chosen.odataType != "" && chosen.odataType != "#microsoft.graph.fileAttachment" {
+		return nil, fmt.Errorf("attachment %q has unsupported type %s (only file attachments can be downloaded)", chosen.name, chosen.odataType)
+	}
+	if chosen.size > maxDownloadBytes {
+		return nil, fmt.Errorf("attachment %q (%s) exceeds the %d MB download limit", chosen.name, formatSize(chosen.size), maxDownloadBytes>>20)
+	}
+
+	attURL := fmt.Sprintf("%s/messages/%s/attachments/%s",
+		graphUserURL(cfg), url.PathEscape(messageID), url.PathEscape(chosen.id))
+	attData, err := graphAPIRequest(&cfg, "GET", attURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	var full struct {
+		ODataType    string `json:"@odata.type"`
+		Name         string `json:"name"`
+		ContentType  string `json:"contentType"`
+		ContentBytes string `json:"contentBytes"`
+	}
+	if err := json.Unmarshal(attData, &full); err != nil {
+		return nil, err
+	}
+	if full.ODataType != "" && full.ODataType != "#microsoft.graph.fileAttachment" {
+		return nil, fmt.Errorf("attachment %q has unsupported type %s (only file attachments can be downloaded)", chosen.name, full.ODataType)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(full.ContentBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode attachment %q: %w", chosen.name, err)
+	}
+	if len(decoded) > maxDownloadBytes {
+		return nil, fmt.Errorf("attachment %q exceeds the %d MB download limit", chosen.name, maxDownloadBytes>>20)
+	}
+
+	name := full.Name
+	if name == "" {
+		name = chosen.name
+	}
+	ct := full.ContentType
+	if ct == "" {
+		ct = chosen.contentType
+	}
+	path, err := writeUniqueFile(saveDir, name, decoded)
+	if err != nil {
+		return nil, err
+	}
+	return &DownloadedAttachment{
+		Filename:    name,
+		ContentType: ct,
+		Size:        len(decoded),
+		Path:        path,
+	}, nil
 }
 
 // CreateFolderGraph creates a mail folder (and any missing parents) for a "Parent/Child" path.

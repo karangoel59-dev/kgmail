@@ -22,13 +22,15 @@ COMMANDS:
   mcp                           Run the native MCP stdio server for AI agents
   list, accounts                List configured accounts and test connection status
   unread [account]              Fetch recent unread emails (safe read-only PEEK mode)
-  search <query>                Search emails across accounts by keyword
+  search [query]                Search emails across accounts by keyword and/or filters
   read <account> <id>           Read full email content and headers by ID
+  download <acc> <id> <file>    Download an attachment from an email
   folders <account>             List all mailboxes/folders for an account
   move <account> <ids> <folder> Move emails (comma-separated IDs) into a folder
   mark-read <account> <ids>     Mark emails (comma-separated IDs) as read
   mark-unread <account> <ids>   Mark emails (comma-separated IDs) as unread
   mkdir <account> <folder>      Create a mail folder ("Parent/Child" for nested)
+  draft                         Save an email as a draft without sending
   send                          Send an email (SMTP or Microsoft Graph)
   add-account <name>            Add or update an email account
   remove-account <name>         Remove an email account
@@ -49,10 +51,11 @@ EXAMPLES:
 
   # Search emails:
   kgmail search "invoice" --account zoho
-  kgmail search "security alert"
+  kgmail search --from boss@example.com --unread --has-attachments --since 2026-12-01
 
-  # Read an email:
+  # Read an email or download an attachment:
   kgmail read google 1234
+  kgmail download google 1234 report.pdf --dir ~/Downloads
 
   # Organize: file emails into a folder (create it if needed)
   kgmail move google 1234,1235 Receipts --create
@@ -61,7 +64,8 @@ EXAMPLES:
   kgmail mark-unread google 1234 --folder Receipts
   kgmail mkdir work "Projects/2026"
 
-  # Send an email (optionally as a threaded reply):
+  # Save a draft (or send an email, optionally as a threaded reply):
+  kgmail draft --account work --to a@x.com --subject "Re: Hi" --body "Draft reply" --in-reply-to "<id@x.com>"
   kgmail send --account google --to a@x.com --cc b@x.com --subject "Hi" --body "Hello"
   kgmail send --account google --to a@x.com --subject "Re: Hi" --body "Thanks" --in-reply-to "<id@x.com>"
   kgmail send --account google --to a@x.com --subject "Report" --body "Attached" --attach ~/Documents/report.pdf
@@ -105,6 +109,9 @@ func main() {
 	case "read":
 		runRead()
 
+	case "download":
+		runDownload()
+
 	case "folders":
 		runFolders()
 
@@ -119,6 +126,9 @@ func main() {
 
 	case "mkdir", "create-folder":
 		runMkdir()
+
+	case "draft":
+		runDraft()
 
 	case "send":
 		runSend()
@@ -253,17 +263,47 @@ func runUnread() {
 }
 
 func runSearch() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: kgmail search <query> [--account <name>] [--limit N] [--folder FOLDER]")
-		os.Exit(1)
+	args := os.Args[2:]
+	query := ""
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		query = args[0]
+		args = args[1:]
 	}
 
-	query := os.Args[2]
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
 	account := fs.String("account", "all", "Account to search")
 	limit := fs.Int("limit", 10, "Max results")
 	folder := fs.String("folder", "INBOX", "Folder to search")
-	fs.Parse(os.Args[3:])
+	from := fs.String("from", "", "Filter by sender address or name")
+	unread := fs.Bool("unread", false, "Only return unread emails")
+	hasAtt := fs.Bool("has-attachments", false, "Only return emails with attachments")
+	sinceStr := fs.String("since", "", "Only return emails on or after YYYY-MM-DD")
+	beforeStr := fs.String("before", "", "Only return emails strictly before YYYY-MM-DD")
+	fs.Parse(args)
+
+	since, err := parseDateFilter(*sinceStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	before, err := parseDateFilter(*beforeStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
+	filter := SearchFilter{
+		Query:          query,
+		From:           *from,
+		UnreadOnly:     *unread,
+		HasAttachments: *hasAtt,
+		Since:          since,
+		Before:         before,
+	}
+	if filter.IsEmpty() {
+		fmt.Println("Usage: kgmail search [query] [--from <sender>] [--unread] [--has-attachments] [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--account <name>] [--limit N] [--folder FOLDER]")
+		os.Exit(1)
+	}
 
 	cfg, _, err := LoadConfig()
 	if err != nil {
@@ -277,13 +317,18 @@ func runSearch() {
 		os.Exit(1)
 	}
 
+	label := query
+	if label == "" {
+		label = "filter"
+	}
+
 	results := forEachAccount(cfg, names, func(name string, acc AccountConfig) ([]EmailSummary, error) {
-		return SearchEmails(name, acc, query, *folder, *limit)
+		return SearchEmailsFiltered(name, acc, filter, *folder, *limit)
 	})
 
 	total := 0
 	for _, res := range results {
-		fmt.Printf("🔍 Results in [%s] for '%s':\n", res.Name, query)
+		fmt.Printf("🔍 Results in [%s] for '%s':\n", res.Name, label)
 		if res.Err != nil {
 			fmt.Printf("  ❌ Search error: %v\n\n", res.Err)
 			continue
@@ -303,7 +348,18 @@ func runSearch() {
 
 func printSummaries(summaries []EmailSummary) {
 	for _, s := range summaries {
-		fmt.Printf("  • [ID: %s] %s | %s\n", s.ID, s.Date.Format("02 Jan 15:04"), s.From)
+		var flags []string
+		if s.IsRead != nil && !*s.IsRead {
+			flags = append(flags, "unread")
+		}
+		if s.HasAttachments != nil && *s.HasAttachments {
+			flags = append(flags, "📎")
+		}
+		suffix := ""
+		if len(flags) > 0 {
+			suffix = " [" + strings.Join(flags, ", ") + "]"
+		}
+		fmt.Printf("  • [ID: %s] %s | %s%s\n", s.ID, s.Date.Format("02 Jan 15:04"), s.From, suffix)
 		fmt.Printf("    Subject: %s\n", s.Subject)
 		if s.Snippet != "" {
 			fmt.Printf("    Snippet: %s\n", s.Snippet)
@@ -375,6 +431,41 @@ func runRead() {
 	fmt.Println(strings.Repeat("-", 70))
 	fmt.Println(detail.Body)
 	fmt.Println(strings.Repeat("=", 70))
+}
+
+func runDownload() {
+	if len(os.Args) < 5 {
+		fmt.Println("Usage: kgmail download <account> <message_id> <filename> [--folder FOLDER] [--dir DIR]")
+		os.Exit(1)
+	}
+
+	account := os.Args[2]
+	msgID := os.Args[3]
+	filename := os.Args[4]
+
+	fs := flag.NewFlagSet("download", flag.ExitOnError)
+	folder := fs.String("folder", "INBOX", "Folder containing the email")
+	dir := fs.String("dir", "", "Directory to save the attachment into (default: ~/Downloads)")
+	fs.Parse(os.Args[5:])
+
+	cfg, _, err := LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+	acc, ok := cfg.Accounts[account]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Account '%s' not found.\n", account)
+		os.Exit(1)
+	}
+
+	// CLI is invoked directly by the user, so any existing directory is allowed.
+	res, err := DownloadAttachment(acc, msgID, *folder, filename, *dir, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to download attachment: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("✅ Saved %s (%s) to %s\n", res.Filename, formatSize(res.Size), res.Path)
 }
 
 func runFolders() {
@@ -520,6 +611,68 @@ func runMkdir() {
 		fmt.Printf("✅ Created folder %s in [%s].\n", name, account)
 	} else {
 		fmt.Printf("Folder %s already exists in [%s].\n", name, account)
+	}
+}
+
+func runDraft() {
+	fs := flag.NewFlagSet("draft", flag.ExitOnError)
+	account := fs.String("account", "", "Account name to save draft in")
+	to := fs.String("to", "", "Recipient email address(es), comma-separated")
+	cc := fs.String("cc", "", "Cc recipient(s), comma-separated")
+	bcc := fs.String("bcc", "", "Bcc recipient(s), comma-separated")
+	subject := fs.String("subject", "", "Email subject")
+	body := fs.String("body", "", "Email body text")
+	isHTML := fs.Bool("html", false, "Body is HTML")
+	inReplyTo := fs.String("in-reply-to", "", "Message-ID of the email being replied to (threads the draft)")
+	var attach stringList
+	fs.Var(&attach, "attach", "File to attach (repeat for several files)")
+	fs.Parse(os.Args[2:])
+
+	if *account == "" || *to == "" || *subject == "" || *body == "" {
+		fmt.Println("Usage: kgmail draft --account <acc> --to <recipient> --subject <subj> --body <body> [--cc <addrs>] [--bcc <addrs>] [--in-reply-to <message-id>] [--attach <file>]... [--html]")
+		os.Exit(1)
+	}
+
+	cfg, _, err := LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+	acc, ok := cfg.Accounts[*account]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Account '%s' not found.\n", *account)
+		os.Exit(1)
+	}
+
+	attachments, err := loadAttachments(attach, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to attach files: %v\n", err)
+		os.Exit(1)
+	}
+
+	msg := OutgoingEmail{
+		Attachments: attachments,
+		To:          splitAddressList(*to),
+		Cc:          splitAddressList(*cc),
+		Bcc:         splitAddressList(*bcc),
+		Subject:     *subject,
+		Body:        *body,
+		IsHTML:      *isHTML,
+		InReplyTo:   *inReplyTo,
+	}
+
+	draft, err := CreateDraft(acc, msg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to create draft: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("✅ Saved draft in %s for [%s] (not sent).\n", draft.Folder, *account)
+	if draft.ID != "" {
+		fmt.Printf("   Draft ID: %s\n", draft.ID)
+	}
+	if len(attachments) > 0 {
+		fmt.Printf("   Attached: %s\n", describeAttachments(attachments))
 	}
 }
 

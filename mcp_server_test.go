@@ -25,7 +25,7 @@ func TestBuildMCPServer(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"move_emails", "create_folder", "mark_as_read", "mark_as_unread"} {
+	for _, name := range []string{"move_emails", "create_folder", "mark_as_read", "mark_as_unread", "download_attachment", "create_draft"} {
 		tool, ok := tools[name]
 		if !ok {
 			t.Fatalf("tool %s not registered", name)
@@ -48,6 +48,27 @@ func TestBuildMCPServer(t *testing.T) {
 			if _, ok := tool.Tool.InputSchema.Properties[param]; !ok {
 				t.Errorf("expected %s to accept %s", name, param)
 			}
+		}
+	}
+
+	search := tools["search_emails"]
+	for _, param := range []string{"query", "from", "unread_only", "has_attachments", "since", "before"} {
+		if _, ok := search.Tool.InputSchema.Properties[param]; !ok {
+			t.Errorf("expected search_emails to accept %s", param)
+		}
+	}
+
+	dl := tools["download_attachment"]
+	for _, param := range []string{"account", "message_id", "filename", "folder", "save_dir"} {
+		if _, ok := dl.Tool.InputSchema.Properties[param]; !ok {
+			t.Errorf("expected download_attachment to accept %s", param)
+		}
+	}
+
+	draft := tools["create_draft"]
+	for _, param := range []string{"account", "to", "cc", "bcc", "subject", "body", "is_html", "in_reply_to", "attachments"} {
+		if _, ok := draft.Tool.InputSchema.Properties[param]; !ok {
+			t.Errorf("expected create_draft to accept %s", param)
 		}
 	}
 

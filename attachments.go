@@ -15,6 +15,8 @@ const (
 	// maxGraphAttachmentBytes is the combined limit for Microsoft Graph accounts: sendMail
 	// takes attachments inline in a request that must stay under 4 MB.
 	maxGraphAttachmentBytes = 3 << 20
+	// maxDownloadBytes bounds the size of a single downloaded attachment.
+	maxDownloadBytes = 25 << 20
 )
 
 // Attachment is a file attached to an outgoing email.
@@ -148,4 +150,142 @@ func describeAttachments(attachments []Attachment) string {
 		parts[i] = fmt.Sprintf("%s (%s)", a.Name, formatSize(len(a.Data)))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// defaultDownloadDir returns the default directory for saved attachments.
+func defaultDownloadDir() string {
+	return expandHome("~/Downloads")
+}
+
+// sanitizeFilename strips directory components and rejects traversal or hidden names.
+func sanitizeFilename(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	// Strip both POSIX and Windows separators so untrusted sender filenames can't escape.
+	name = strings.ReplaceAll(name, `\`, "/")
+	base := filepath.Base(name)
+	if base == "" || base == "." || base == ".." {
+		return "", fmt.Errorf("invalid attachment filename %q", name)
+	}
+	// Replace control characters and leading dots so saved files aren't hidden.
+	var b strings.Builder
+	for _, r := range base {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimLeft(strings.TrimSpace(b.String()), ".")
+	if clean == "" {
+		return "", fmt.Errorf("invalid attachment filename %q", name)
+	}
+	return clean, nil
+}
+
+// resolveDownloadDir resolves saveDir (creating it if needed when allowed) and ensures it
+// lies within allowedDirs when allowedDirs is non-nil.
+func resolveDownloadDir(saveDir string, allowedDirs []string) (string, error) {
+	if strings.TrimSpace(saveDir) == "" {
+		saveDir = defaultDownloadDir()
+	}
+	dir := expandHome(strings.TrimSpace(saveDir))
+	if !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", fmt.Errorf("invalid save directory %q: %w", saveDir, err)
+		}
+		dir = abs
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("save directory %s does not exist or cannot be resolved: %w", dir, err)
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("save directory %s is not a directory", dir)
+	}
+	if allowedDirs != nil {
+		allowed := false
+		for _, ad := range allowedDirs {
+			root, err := filepath.EvalSymlinks(expandHome(ad))
+			if err != nil {
+				continue
+			}
+			rel, err := filepath.Rel(root, real)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			hidden := false
+			if rel != "." {
+				for _, part := range strings.Split(rel, string(filepath.Separator)) {
+					if strings.HasPrefix(part, ".") {
+						hidden = true
+						break
+					}
+				}
+			}
+			if hidden {
+				return "", fmt.Errorf("save directory %s is inside a hidden folder", real)
+			}
+			allowed = true
+			break
+		}
+		if !allowed {
+			return "", fmt.Errorf("save directory %s is outside the allowed folders (%s); use one of those or update attachment_dirs in the kgmail config",
+				real, strings.Join(allowedDirs, ", "))
+		}
+	}
+	return real, nil
+}
+
+// writeUniqueFile writes data into dir under filename without overwriting existing files,
+// appending " (1)", " (2)", etc. if needed.
+func writeUniqueFile(dir, filename string, data []byte) (string, error) {
+	safe, err := sanitizeFilename(filename)
+	if err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(safe)
+	stem := strings.TrimSuffix(safe, ext)
+	for i := 0; i < 1000; i++ {
+		candidate := safe
+		if i > 0 {
+			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		fullPath := filepath.Join(dir, candidate)
+		f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("failed to create file %s: %w", fullPath, err)
+		}
+		if _, err := f.Write(data); err != nil {
+			f.Close()
+			_ = os.Remove(fullPath)
+			return "", fmt.Errorf("failed to write file %s: %w", fullPath, err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(fullPath)
+			return "", fmt.Errorf("failed to close file %s: %w", fullPath, err)
+		}
+		return fullPath, nil
+	}
+	return "", fmt.Errorf("could not choose a unique filename for %q in %s", safe, dir)
+}
+
+// DownloadAttachment fetches the named attachment from messageID and saves it into saveDir.
+// When allowedDirs is non-nil, saveDir must resolve within one of those directories.
+func DownloadAttachment(cfg AccountConfig, messageID, folder, filename, saveDir string, allowedDirs []string) (*DownloadedAttachment, error) {
+	filename = strings.TrimSpace(filename)
+	if filename == "" {
+		return nil, fmt.Errorf("attachment filename is required")
+	}
+	dir, err := resolveDownloadDir(saveDir, allowedDirs)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.IsGraph() {
+		return DownloadAttachmentGraph(cfg, messageID, filename, dir)
+	}
+	return DownloadAttachmentIMAP(cfg, messageID, folder, filename, dir)
 }

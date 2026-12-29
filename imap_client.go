@@ -13,6 +13,7 @@ import (
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
+	"github.com/emersion/go-message/mail"
 )
 
 const defaultTimeout = 10 * time.Second
@@ -187,10 +188,79 @@ func GetUnreadEmails(accountName string, cfg AccountConfig, folder string, limit
 	return fetchSummaries(c, accountName, newestUIDs(uids, limit))
 }
 
+// parseDateFilter parses a YYYY-MM-DD date string (or RFC3339 timestamp).
+func parseDateFilter(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid date %q: use YYYY-MM-DD (e.g. 2026-12-01)", s)
+}
+
+// buildIMAPSearchCriteria converts SearchFilter into an IMAP SearchCriteria.
+func buildIMAPSearchCriteria(f SearchFilter) *imap.SearchCriteria {
+	criteria := imap.NewSearchCriteria()
+	if f.Query != "" {
+		criteria.Text = []string{f.Query}
+	}
+	if f.From != "" {
+		criteria.Header.Add("From", f.From)
+	}
+	if f.UnreadOnly {
+		criteria.WithoutFlags = []string{imap.SeenFlag}
+	}
+	if !f.Since.IsZero() {
+		criteria.Since = f.Since
+	}
+	if !f.Before.IsZero() {
+		criteria.Before = f.Before
+	}
+	return criteria
+}
+
+// hasAttachment reports whether a message's IMAP BodyStructure contains an attachment part.
+func hasAttachment(bs *imap.BodyStructure) bool {
+	if bs == nil {
+		return false
+	}
+	if strings.EqualFold(bs.Disposition, "attachment") {
+		return true
+	}
+	if len(bs.Parts) == 0 {
+		// Some servers mark named files without an explicit "attachment" disposition.
+		if !strings.EqualFold(bs.MIMEType, "text") && !strings.EqualFold(bs.MIMEType, "multipart") {
+			if name, ok := bs.DispositionParams["filename"]; ok && name != "" {
+				return true
+			}
+			if name, ok := bs.Params["name"]; ok && name != "" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, part := range bs.Parts {
+		if hasAttachment(part) {
+			return true
+		}
+	}
+	return false
+}
+
 // SearchEmails searches for emails matching query in ReadOnly mode.
 func SearchEmails(accountName string, cfg AccountConfig, query string, folder string, limit int) ([]EmailSummary, error) {
+	return SearchEmailsFiltered(accountName, cfg, SearchFilter{Query: query}, folder, limit)
+}
+
+// SearchEmailsFiltered searches for emails matching filter in ReadOnly mode.
+func SearchEmailsFiltered(accountName string, cfg AccountConfig, filter SearchFilter, folder string, limit int) ([]EmailSummary, error) {
 	if cfg.IsGraph() {
-		return SearchEmailsGraph(accountName, cfg, query, folder, limit)
+		return SearchEmailsGraphFiltered(accountName, cfg, filter, folder, limit)
 	}
 
 	if folder == "" {
@@ -208,18 +278,21 @@ func SearchEmails(accountName string, cfg AccountConfig, query string, folder st
 		return nil, fmt.Errorf("failed to select folder %s: %w", folder, err)
 	}
 
-	// 1. Try search with TEXT
-	criteria := imap.NewSearchCriteria()
-	criteria.Text = []string{query}
+	criteria := buildIMAPSearchCriteria(filter)
 	uids, err := c.UidSearch(criteria)
 
 	// Fall back to the union of Subject and From matches if TEXT search fails or finds nothing
-	if err != nil || len(uids) == 0 {
+	if filter.Query != "" && (err != nil || len(uids) == 0) {
 		seen := make(map[uint32]bool)
 		uids = nil
 		for _, field := range []string{"Subject", "From"} {
-			fallback := imap.NewSearchCriteria()
-			fallback.Header.Add(field, query)
+			fallback := buildIMAPSearchCriteria(SearchFilter{
+				From:       filter.From,
+				UnreadOnly: filter.UnreadOnly,
+				Since:      filter.Since,
+				Before:     filter.Before,
+			})
+			fallback.Header.Add(field, filter.Query)
 			found, ferr := c.UidSearch(fallback)
 			if ferr != nil {
 				continue
@@ -231,9 +304,60 @@ func SearchEmails(accountName string, cfg AccountConfig, query string, folder st
 				}
 			}
 		}
+	} else if err != nil {
+		return nil, fmt.Errorf("search failed: %w", err)
+	}
+
+	if filter.HasAttachments {
+		// IMAP SEARCH lacks a portable attachment filter, so inspect BodyStructure on a bounded pool.
+		pool := limit * 5
+		if pool < 100 {
+			pool = 100
+		}
+		candidates := newestUIDs(uids, pool)
+		uids, err = filterUIDsWithAttachments(c, candidates, limit)
+		if err != nil {
+			return nil, err
+		}
+		return fetchSummaries(c, accountName, uids)
 	}
 
 	return fetchSummaries(c, accountName, newestUIDs(uids, limit))
+}
+
+// filterUIDsWithAttachments returns up to limit UIDs (preserving order) that have attachments.
+func filterUIDsWithAttachments(c *client.Client, uids []uint32, limit int) ([]uint32, error) {
+	if len(uids) == 0 {
+		return nil, nil
+	}
+	seqset := new(imap.SeqSet)
+	seqset.AddNum(uids...)
+	messages := make(chan *imap.Message, len(uids))
+	done := make(chan error, 1)
+	go func() {
+		done <- c.UidFetch(seqset, []imap.FetchItem{imap.FetchUid, imap.FetchBodyStructure}, messages)
+	}()
+
+	withAtt := make(map[uint32]bool, len(uids))
+	for msg := range messages {
+		if hasAttachment(msg.BodyStructure) {
+			withAtt[msg.Uid] = true
+		}
+	}
+	if err := <-done; err != nil {
+		return nil, fmt.Errorf("failed to check attachments: %w", err)
+	}
+
+	var matched []uint32
+	for _, uid := range uids {
+		if withAtt[uid] {
+			matched = append(matched, uid)
+			if len(matched) >= limit {
+				break
+			}
+		}
+	}
+	return matched, nil
 }
 
 // fetchSummaries fetches envelopes and snippets for uids, returned in the same order as uids.
@@ -256,6 +380,8 @@ func fetchSummaries(c *client.Client, accountName string, uids []uint32) ([]Emai
 		imap.FetchEnvelope,
 		imap.FetchUid,
 		imap.FetchInternalDate,
+		imap.FetchFlags,
+		imap.FetchBodyStructure,
 		section.FetchItem(),
 	}
 
@@ -268,9 +394,19 @@ func fetchSummaries(c *client.Client, accountName string, uids []uint32) ([]Emai
 	byUID := make(map[uint32]EmailSummary, len(uids))
 	var retry []uint32
 	for msg := range messages {
+		isRead := false
+		for _, f := range msg.Flags {
+			if f == imap.SeenFlag {
+				isRead = true
+				break
+			}
+		}
+		hasAtt := hasAttachment(msg.BodyStructure)
 		summary := EmailSummary{
-			Account: accountName,
-			ID:      strconv.FormatUint(uint64(msg.Uid), 10),
+			Account:        accountName,
+			ID:             strconv.FormatUint(uint64(msg.Uid), 10),
+			IsRead:         &isRead,
+			HasAttachments: &hasAtt,
 		}
 
 		if msg.Envelope != nil {
@@ -470,4 +606,134 @@ func formatAddress(a *imap.Address) string {
 		return fmt.Sprintf("%s <%s@%s>", a.PersonalName, a.MailboxName, a.HostName)
 	}
 	return fmt.Sprintf("%s@%s", a.MailboxName, a.HostName)
+}
+
+// DownloadAttachmentIMAP fetches the named attachment from an IMAP message without marking it read.
+func DownloadAttachmentIMAP(cfg AccountConfig, id, folder, filename, saveDir string) (*DownloadedAttachment, error) {
+	if folder == "" {
+		folder = "INBOX"
+	}
+	uid, parseErr := strconv.ParseUint(id, 10, 32)
+	if parseErr != nil || uid == 0 {
+		return nil, fmt.Errorf("invalid message ID '%s' for IMAP: must be a numeric UID", id)
+	}
+
+	c, err := DialIMAP(cfg, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Logout()
+
+	if _, err = c.Select(folder, true); err != nil {
+		return nil, fmt.Errorf("failed to select folder %s: %w", folder, err)
+	}
+
+	seqset := new(imap.SeqSet)
+	seqset.AddNum(uint32(uid))
+	section := &imap.BodySectionName{Peek: true}
+
+	messages := make(chan *imap.Message, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.UidFetch(seqset, []imap.FetchItem{imap.FetchUid, section.FetchItem()}, messages)
+	}()
+
+	msg := <-messages
+	if err := <-done; err != nil {
+		return nil, fmt.Errorf("fetch failed for message ID %s: %w", id, err)
+	}
+	if msg == nil {
+		return nil, fmt.Errorf("message %s not found in %s", id, folder)
+	}
+
+	r := msg.GetBody(section)
+	if r == nil {
+		return nil, fmt.Errorf("message %s has no body", id)
+	}
+
+	mr, err := mail.CreateReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse message %s: %w", id, err)
+	}
+
+	type foundAtt struct {
+		name        string
+		contentType string
+		data        []byte
+	}
+	var available []string
+	var exact *foundAtt
+	var ciMatches []foundAtt
+
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+		var name, contentType string
+		switch h := p.Header.(type) {
+		case *mail.AttachmentHeader:
+			name, _ = h.Filename()
+			contentType, _, _ = h.ContentType()
+		case *mail.InlineHeader:
+			ct, ctParams, _ := h.ContentType()
+			_, dispParams, _ := h.ContentDisposition()
+			if fn := dispParams["filename"]; fn != "" {
+				name = fn
+				contentType = ct
+			} else if fn := ctParams["name"]; fn != "" {
+				name = fn
+				contentType = ct
+			}
+		}
+		if name == "" {
+			continue
+		}
+		available = append(available, name)
+		if name != filename && !strings.EqualFold(name, filename) {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(p.Body, maxDownloadBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("failed to read attachment %q: %w", name, err)
+		}
+		if len(data) > maxDownloadBytes {
+			return nil, fmt.Errorf("attachment %q exceeds the %d MB download limit", name, maxDownloadBytes>>20)
+		}
+		att := foundAtt{name: name, contentType: contentType, data: data}
+		if name == filename {
+			exact = &att
+			break
+		}
+		ciMatches = append(ciMatches, att)
+	}
+
+	var chosen *foundAtt
+	switch {
+	case exact != nil:
+		chosen = exact
+	case len(ciMatches) == 1:
+		chosen = &ciMatches[0]
+	case len(ciMatches) > 1:
+		return nil, fmt.Errorf("multiple attachments match %q (case-insensitively): %s", filename, strings.Join(available, ", "))
+	default:
+		if len(available) == 0 {
+			return nil, fmt.Errorf("message %s has no attachments", id)
+		}
+		return nil, fmt.Errorf("attachment %q not found in message %s (available: %s)", filename, id, strings.Join(available, ", "))
+	}
+
+	path, err := writeUniqueFile(saveDir, chosen.name, chosen.data)
+	if err != nil {
+		return nil, err
+	}
+	return &DownloadedAttachment{
+		Filename:    chosen.name,
+		ContentType: chosen.contentType,
+		Size:        len(chosen.data),
+		Path:        path,
+	}, nil
 }
