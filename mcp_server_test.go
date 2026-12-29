@@ -25,7 +25,7 @@ func TestBuildMCPServer(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"move_emails", "create_folder"} {
+	for _, name := range []string{"move_emails", "create_folder", "mark_as_read", "mark_as_unread"} {
 		tool, ok := tools[name]
 		if !ok {
 			t.Fatalf("tool %s not registered", name)
@@ -36,6 +36,18 @@ func TestBuildMCPServer(t *testing.T) {
 		}
 		if a.DestructiveHint == nil || *a.DestructiveHint {
 			t.Errorf("expected %s to be annotated non-destructive (it is reversible)", name)
+		}
+	}
+
+	for _, name := range []string{"mark_as_read", "mark_as_unread"} {
+		tool := tools[name]
+		if h := tool.Tool.Annotations.IdempotentHint; h == nil || !*h {
+			t.Errorf("expected %s to be annotated idempotent", name)
+		}
+		for _, param := range []string{"account", "message_ids", "folder"} {
+			if _, ok := tool.Tool.InputSchema.Properties[param]; !ok {
+				t.Errorf("expected %s to accept %s", name, param)
+			}
 		}
 	}
 

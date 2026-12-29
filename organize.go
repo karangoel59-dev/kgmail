@@ -26,6 +26,12 @@ type MoveResult struct {
 	NotFound []string     `json:"not_found,omitempty"`
 }
 
+// MarkResult summarizes a mark-read/unread request.
+type MarkResult struct {
+	Updated  []string `json:"updated"`
+	NotFound []string `json:"not_found,omitempty"`
+}
+
 // parseUIDs validates IMAP message IDs (UIDs), dropping duplicates while keeping order.
 func parseUIDs(ids []string) ([]uint32, error) {
 	seen := make(map[uint32]bool)
@@ -119,6 +125,23 @@ func CreateFolder(cfg AccountConfig, name string) (bool, error) {
 	return true, nil
 }
 
+// findPresentUIDs returns the subset of uids that exist in the currently selected mailbox.
+func findPresentUIDs(c *client.Client, uids []uint32) (map[uint32]bool, error) {
+	requested := new(imap.SeqSet)
+	requested.AddNum(uids...)
+	criteria := imap.NewSearchCriteria()
+	criteria.Uid = requested
+	found, err := c.UidSearch(criteria)
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up messages: %w", err)
+	}
+	present := make(map[uint32]bool, len(found))
+	for _, uid := range found {
+		present[uid] = true
+	}
+	return present, nil
+}
+
 // MoveEmails moves messages (by the IDs returned from unread/search) from folder to dest.
 // Flags such as unread are preserved. With createIfMissing, dest is created first if needed.
 func MoveEmails(cfg AccountConfig, ids []string, folder, dest string, createIfMissing bool) (*MoveResult, error) {
@@ -176,17 +199,9 @@ func MoveEmails(cfg AccountConfig, ids []string, folder, dest string, createIfMi
 	}
 
 	// UID MOVE silently skips unknown UIDs, so look them up first to report what wasn't found
-	requested := new(imap.SeqSet)
-	requested.AddNum(uids...)
-	criteria := imap.NewSearchCriteria()
-	criteria.Uid = requested
-	found, err := c.UidSearch(criteria)
+	present, err := findPresentUIDs(c, uids)
 	if err != nil {
-		return nil, fmt.Errorf("failed to look up messages: %w", err)
-	}
-	present := make(map[uint32]bool, len(found))
-	for _, uid := range found {
-		present[uid] = true
+		return nil, err
 	}
 
 	result := &MoveResult{}
@@ -204,6 +219,64 @@ func MoveEmails(cfg AccountConfig, ids []string, folder, dest string, createIfMi
 	if len(result.Moved) > 0 {
 		if err := c.UidMove(toMove, dest); err != nil {
 			return nil, fmt.Errorf("failed to move messages to %s: %w", dest, err)
+		}
+	}
+	return result, nil
+}
+
+// MarkEmails marks messages (by the IDs returned from unread/search) as read or unread.
+func MarkEmails(cfg AccountConfig, ids []string, folder string, read bool) (*MarkResult, error) {
+	ids, err := cleanIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.IsGraph() {
+		return MarkEmailsGraph(cfg, ids, read)
+	}
+
+	if folder == "" {
+		folder = "INBOX"
+	}
+	uids, err := parseUIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	c, err := DialIMAP(cfg, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Logout()
+
+	if _, err := c.Select(folder, false); err != nil {
+		return nil, fmt.Errorf("failed to select folder %s: %w", folder, err)
+	}
+
+	// UID STORE silently skips unknown UIDs, so look them up first to report what wasn't found
+	present, err := findPresentUIDs(c, uids)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &MarkResult{}
+	toUpdate := new(imap.SeqSet)
+	for _, uid := range uids {
+		id := strconv.FormatUint(uint64(uid), 10)
+		if present[uid] {
+			toUpdate.AddNum(uid)
+			result.Updated = append(result.Updated, id)
+		} else {
+			result.NotFound = append(result.NotFound, id)
+		}
+	}
+
+	if len(result.Updated) > 0 {
+		op := imap.FormatFlagsOp(imap.AddFlags, true)
+		if !read {
+			op = imap.FormatFlagsOp(imap.RemoveFlags, true)
+		}
+		if err := c.UidStore(toUpdate, op, []interface{}{imap.SeenFlag}, nil); err != nil {
+			return nil, fmt.Errorf("failed to update read status: %w", err)
 		}
 	}
 	return result, nil

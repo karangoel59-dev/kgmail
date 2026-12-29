@@ -26,6 +26,8 @@ COMMANDS:
   read <account> <id>           Read full email content and headers by ID
   folders <account>             List all mailboxes/folders for an account
   move <account> <ids> <folder> Move emails (comma-separated IDs) into a folder
+  mark-read <account> <ids>     Mark emails (comma-separated IDs) as read
+  mark-unread <account> <ids>   Mark emails (comma-separated IDs) as unread
   mkdir <account> <folder>      Create a mail folder ("Parent/Child" for nested)
   send                          Send an email (SMTP or Microsoft Graph)
   add-account <name>            Add or update an email account
@@ -55,6 +57,8 @@ EXAMPLES:
   # Organize: file emails into a folder (create it if needed)
   kgmail move google 1234,1235 Receipts --create
   kgmail move google 88 INBOX --folder Receipts
+  kgmail mark-read google 1234,1235
+  kgmail mark-unread google 1234 --folder Receipts
   kgmail mkdir work "Projects/2026"
 
   # Send an email (optionally as a threaded reply):
@@ -106,6 +110,12 @@ func main() {
 
 	case "move", "mv":
 		runMove()
+
+	case "mark-read", "mark-as-read":
+		runMark(true)
+
+	case "mark-unread", "mark-as-unread":
+		runMark(false)
 
 	case "mkdir", "create-folder":
 		runMkdir()
@@ -436,6 +446,48 @@ func runMove() {
 			fmt.Printf("  %s -> %s\n", m.ID, m.NewID)
 		}
 	}
+	if len(result.NotFound) > 0 {
+		fmt.Printf("⚠️ Not found: %s\n", strings.Join(result.NotFound, ", "))
+	}
+}
+
+func runMark(read bool) {
+	name := "mark-read"
+	state := "read"
+	if !read {
+		name = "mark-unread"
+		state = "unread"
+	}
+	if len(os.Args) < 4 {
+		fmt.Printf("Usage: kgmail %s <account> <id[,id...]> [--folder SOURCE]\n", name)
+		os.Exit(1)
+	}
+
+	account := os.Args[2]
+	ids := splitAddressList(os.Args[3])
+
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	folder := fs.String("folder", "INBOX", "Folder the emails are currently in")
+	fs.Parse(os.Args[4:])
+
+	cfg, _, err := LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+	acc, ok := cfg.Accounts[account]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Account '%s' not found.\n", account)
+		os.Exit(1)
+	}
+
+	result, err := MarkEmails(acc, ids, *folder, read)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to mark emails as %s: %v\n", state, err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("✅ Marked %d email(s) as %s.\n", len(result.Updated), state)
 	if len(result.NotFound) > 0 {
 		fmt.Printf("⚠️ Not found: %s\n", strings.Join(result.NotFound, ", "))
 	}

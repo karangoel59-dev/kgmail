@@ -79,3 +79,35 @@ func TestFormatMoveResult(t *testing.T) {
 		t.Errorf("expected hint about new IDs for IMAP:\n%s", out)
 	}
 }
+
+func TestMarkEmails_Validation(t *testing.T) {
+	acc := AccountConfig{Host: "imap.example.com", Username: "u", Password: "p"}
+	if _, err := MarkEmails(acc, nil, "INBOX", true); err == nil {
+		t.Errorf("expected error for no IDs")
+	}
+	if _, err := MarkEmails(acc, []string{"abc"}, "INBOX", true); err == nil {
+		t.Errorf("expected error for non-numeric IMAP ID")
+	}
+	if _, err := MarkEmails(acc, []string{"0"}, "INBOX", false); err == nil {
+		t.Errorf("expected error for zero IMAP UID")
+	}
+}
+
+func TestFormatMarkResult(t *testing.T) {
+	out := formatMarkResult("google", "INBOX", false, true, &MarkResult{
+		Updated:  []string{"10", "12"},
+		NotFound: []string{"99"},
+	})
+	for _, want := range []string{"Marked 2 email(s) as read", "in `INBOX`", "Not found", "99"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+
+	out = formatMarkResult("work", "INBOX", true, false, &MarkResult{Updated: []string{"id1"}})
+	for _, want := range []string{"Marked 1 email(s) as unread", "in its folder"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
