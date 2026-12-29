@@ -24,14 +24,16 @@ A lightweight, high-performance Multi-Account Email Manager and native **Model C
 | :--- | :--- | :--- |
 | `list_accounts` | Lists all configured accounts and tests IMAP connection health | None |
 | `get_unread_emails` | Fetches recent unread emails across one or all accounts in safe PEEK mode | `account` (default: `"all"`), `limit` (default: 10), `folder` (default: `"INBOX"`) |
-| `search_emails` | Searches emails by keyword, sender, or subject across accounts | `query` *(required)*, `account`, `limit`, `folder` |
+| `search_emails` | Searches emails by keyword and/or filters (`from`, `unread_only`, `has_attachments`, `since`, `before`) in safe read-only mode | `query`, `from`, `unread_only`, `has_attachments`, `since`, `before`, `account`, `limit`, `folder` |
 | `read_email` | Retrieves full headers, recipients, and sanitized body for an email by ID | `account` *(required)*, `message_id` *(required)*, `folder`, `max_length` |
+| `download_attachment` | Downloads a named attachment to an allowed local folder (default: `~/Downloads`) without marking the email read or overwriting existing files | `account` *(required)*, `message_id` *(required)*, `filename` *(required)*, `folder`, `save_dir` |
 | `list_folders` | Lists all available mailboxes/folders for an account (e.g. INBOX, Sent, Archive, Spam) | `account` *(required)* |
 | `move_emails` | Moves emails into another folder to organize the mailbox; unread status is preserved and moves are reversible | `account` *(required)*, `message_ids` *(required)*, `destination` *(required)*, `folder`, `create_if_missing` |
 | `create_folder` | Creates a mail folder; use `/` for nested folders (e.g. `Receipts/2026`) | `account` *(required)*, `name` *(required)* |
 | `mark_as_read` | Marks one or more emails as read; reversible with `mark_as_unread` | `account` *(required)*, `message_ids` *(required)*, `folder` |
 | `mark_as_unread` | Marks one or more emails as unread; reversible with `mark_as_read` | `account` *(required)*, `message_ids` *(required)*, `folder` |
-| `send_email` | Sends an email via SMTP (or Microsoft Graph for Graph accounts). Annotated as destructive so MCP clients can ask before sending | `account` *(required)*, `to` *(required)*, `subject` *(required)*, `body` *(required)*, `cc`, `bcc`, `is_html`, `in_reply_to`, `attachments` |
+| `create_draft` | Saves an email (or threaded reply with `in_reply_to`) as a draft without sending it | `account` *(required)*, `to` *(required)*, `subject` *(required)*, `body` *(required)*, `cc`, `bcc`, `is_html`, `in_reply_to`, `attachments` |
+| `send_email` | Sends an email via SMTP or Microsoft Graph (supports threaded replies via `in_reply_to` on both). Annotated as destructive so MCP clients can ask before sending | `account` *(required)*, `to` *(required)*, `subject` *(required)*, `body` *(required)*, `cc`, `bcc`, `is_html`, `in_reply_to`, `attachments` |
 
 ---
 
@@ -168,12 +170,13 @@ kgmail list
 kgmail unread
 kgmail unread google --limit 5
 
-# Search emails by keyword
+# Search emails by keyword and/or filters
 kgmail search "invoice"
-kgmail search "verification code" --account google --limit 3
+kgmail search --from boss@example.com --unread --has-attachments --since 2026-12-01
 
-# Read an email by ID (the IMAP UID shown by unread/search; stable across deletions)
+# Read an email or download an attachment
 kgmail read google 197
+kgmail download google 197 report.pdf --dir ~/Downloads
 
 # List folders / mailboxes
 kgmail folders google
@@ -185,7 +188,10 @@ kgmail mark-read google 1234,1235
 kgmail mark-unread google 1234 --folder Receipts
 kgmail mkdir work "Projects/2026"
 
-# Send an email via SMTP
+# Save a draft without sending (supports --in-reply-to and --attach)
+kgmail draft --account work --to colleague@example.com --subject "Re: Update" --body "Draft reply." --in-reply-to "<original-message-id@example.com>"
+
+# Send an email via SMTP or Microsoft Graph
 kgmail send --account google --to colleague@example.com --subject "Meeting update" --body "See you at 3 PM."
 
 # Attach files (repeat --attach for several)

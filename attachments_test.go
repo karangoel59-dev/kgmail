@@ -154,3 +154,68 @@ func TestGraphFileAttachments(t *testing.T) {
 		t.Errorf("expected Graph size limit error")
 	}
 }
+
+func TestSanitizeFilename(t *testing.T) {
+	cases := map[string]string{
+		"report.pdf":          "report.pdf",
+		"../../etc/passwd":    "passwd",
+		`..\evil\payload.exe`: "payload.exe",
+		".hidden.txt":         "hidden.txt",
+		"bad\x00name.pdf":     "badname.pdf",
+	}
+	for in, want := range cases {
+		got, err := sanitizeFilename(in)
+		if err != nil || got != want {
+			t.Errorf("sanitizeFilename(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", "..."} {
+		if _, err := sanitizeFilename(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestResolveDownloadDirAndWriteUnique(t *testing.T) {
+	base := t.TempDir()
+	allowed := filepath.Join(base, "Downloads")
+	sub := filepath.Join(allowed, "invoices")
+	hidden := filepath.Join(allowed, ".secret")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{allowed, sub, hidden, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs := []string{allowed}
+
+	if _, err := resolveDownloadDir(allowed, dirs); err != nil {
+		t.Errorf("allowed dir rejected: %v", err)
+	}
+	if _, err := resolveDownloadDir(sub, dirs); err != nil {
+		t.Errorf("allowed subdir rejected: %v", err)
+	}
+	if _, err := resolveDownloadDir(hidden, dirs); err == nil {
+		t.Errorf("hidden subdir should be rejected")
+	}
+	if _, err := resolveDownloadDir(outside, dirs); err == nil {
+		t.Errorf("outside dir should be rejected")
+	}
+
+	p1, err := writeUniqueFile(allowed, "doc.txt", []byte("one"))
+	if err != nil {
+		t.Fatalf("writeUniqueFile 1: %v", err)
+	}
+	p2, err := writeUniqueFile(allowed, "doc.txt", []byte("two"))
+	if err != nil {
+		t.Fatalf("writeUniqueFile 2: %v", err)
+	}
+	if p1 == p2 || filepath.Base(p2) != "doc (1).txt" {
+		t.Errorf("expected collision suffix, got %q and %q", p1, p2)
+	}
+	b1, _ := os.ReadFile(p1)
+	b2, _ := os.ReadFile(p2)
+	if string(b1) != "one" || string(b2) != "two" {
+		t.Errorf("contents mismatch: %q / %q", b1, b2)
+	}
+}
